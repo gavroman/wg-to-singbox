@@ -38,6 +38,22 @@ VPN_CONFIG=./configs/vpn.private.json
 
 ## Создание и обновление профиля
 
+Для Hysteria 2 добавьте в `connections` запись с точным именем inbound в 3x-ui:
+
+```json
+{
+  "3x-riga-hy2": {
+    "type": "hysteria2",
+    "panel": "3x-main",
+    "inbound": { "port": 443, "obfs": "salamander" }
+  }
+}
+```
+
+Для `3x-main` подготовьте публичный PEM в `configs/certs/3x-main.pem` через [setup-hy2-cert.sh](scripts/setup-hy2-cert.sh). Другой путь можно указать в `inbound.certFile`. Адрес подключения берётся из hostname панели, серверные файлы — `/root/cert/hysteria2/server.crt` и `server.key` в том же каталоге. UDP/443 совместим с VLESS на TCP/443. Значение `obfs: "none"` отключает маскировку. При создании Salamander CLI один раз генерирует пароль inbound; персональный `auth` выдаёт панель.
+
+Для конвертации или загрузки уже полученной ссылки `hysteria2://` или `hy2://` используйте конфиг с зарегистрированным HY2-подключением и его PEM. CLI сверяет `pinSHA256` всего сертификата из ссылки и вычисляет отдельный SHA-256 публичного ключа для sing-box 1.14.4.
+
 ```bash
 npm run config:check -- --config configs/vpn.private.json
 npm run panels:check -- --config configs/vpn.private.json

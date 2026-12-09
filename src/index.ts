@@ -11,6 +11,8 @@ export { uploadProfile } from './provision/upload.js';
 export { runCli } from './cli/index.js';
 export { loadVpnConfig, parseVpnConfig } from './config/private.js';
 export type { VpnConfig } from './config/private.js';
+export { loadHysteriaCertificates } from './config/hysteria-certificates.js';
+export type { HysteriaCertificates } from './config/hysteria-certificates.js';
 export { ConnectionConverter, wireGuardToUri, convertInput } from './conversion/connections.js';
 export { collectConnections, checkPanels } from './panels/index.js';
 export { prepareProfile, provisionManaged } from './provision/managed.js';

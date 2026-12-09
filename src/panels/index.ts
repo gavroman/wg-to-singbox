@@ -1,5 +1,6 @@
 import type { VpnConfig, ConnectionConfig } from '../config/private.js';
 import { requireConfig, subnetsOverlap } from '../config/private.js';
+import { loadHysteriaCertificates, type HysteriaCertificates } from '../config/hysteria-certificates.js';
 import { parseWireGuard } from '../conversion/parser.js';
 import { wireGuardToUri } from '../conversion/connections.js';
 import { obtainWireGuard } from '../wireguard/index.js';
@@ -10,7 +11,7 @@ import { ThreeXClientApi } from './three-x.js';
 export { ClientPatchRegistry, createClientPatchRegistry, applyClientPatches } from './client-patches.js';
 export type { ClientPatch, ClientPatchHandler, ClientPatchContext, ClientPatchTransport } from './client-patches.js';
 
-export interface CollectOptions { clientId?: string; onlyConnection?: string; wireguardOnly?: boolean; readOnly?: boolean }
+export interface CollectOptions { clientId?: string; onlyConnection?: string; wireguardOnly?: boolean; readOnly?: boolean; certificates?: HysteriaCertificates }
 
 function selectedConnections(config: VpnConfig, options: CollectOptions): [string, ConnectionConfig][] {
   requireConfig(config, ['panels']);
@@ -26,6 +27,7 @@ function selectedConnections(config: VpnConfig, options: CollectOptions): [strin
 export async function collectConnections(config: VpnConfig, name: string, options: CollectOptions = {}): Promise<Record<string, string>> {
   name = normalizeProfileName(name);
   const selected = selectedConnections(config, options);
+  const certificates = options.certificates ?? await loadHysteriaCertificates(config, selected);
   const obtained = new Map<string, string>();
   const panelNames = [...new Set(selected.map(([, connection]) => connection.panel))].sort((a, b) =>
     Number(config.panels![b]!.type === 'wg-easy') - Number(config.panels![a]!.type === 'wg-easy'));
@@ -52,7 +54,7 @@ export async function collectConnections(config: VpnConfig, name: string, option
           throw new UserError(`Подключение ${connectionName}: подсеть пересекается с адресной сетью wg-easy.`);
         }
       }
-      const api = new ThreeXClientApi(panel.url, panel.apiToken);
+      const api = new ThreeXClientApi(panel.url, panel.apiToken, undefined, certificates);
       const inbounds = await api.listInbounds();
       const targets = [];
       for (const [connectionName, connection] of group) {
@@ -69,6 +71,7 @@ export async function collectConnections(config: VpnConfig, name: string, option
 
 export async function checkPanels(config: VpnConfig): Promise<unknown> {
   const selected = selectedConnections(config, {});
+  const certificates = await loadHysteriaCertificates(config, selected);
   const reports: Record<string, unknown>[] = [];
   for (const panelName of new Set(selected.map(([, connection]) => connection.panel))) {
     const panel = config.panels![panelName]!;
@@ -78,12 +81,11 @@ export async function checkPanels(config: VpnConfig): Promise<unknown> {
       const clients = await api.listClients();
       reports.push({ panel: panelName, type: panel.type, accessible: true, apiVersion: 14, clients: clients.length });
     } else {
-      const api = new ThreeXClientApi(panel.url, panel.apiToken);
+      const api = new ThreeXClientApi(panel.url, panel.apiToken, undefined, certificates);
       const status = await api.status();
       const inbounds = await api.listInbounds();
       const connections = selected.filter(([, x]) => x.panel === panelName).map(([name, connection]) => {
-        const inbound = api.findInbound(inbounds, name);
-        if (inbound) api.validateInbound(inbound, connection, name);
+        const inbound = api.inspectInbound(name, connection, inbounds);
         return { name, status: inbound ? 'exists' : 'will-create', ...(inbound ? { inboundId: inbound.id } : {}) };
       });
       const xray = status.xray !== null && typeof status.xray === 'object' ? status.xray as Record<string, unknown> : {};

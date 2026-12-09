@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path';
 import { PACKAGE_ROOT } from '../config/index.js';
 import { loadVpnConfig, requireConfig } from '../config/private.js';
+import { loadHysteriaCertificates, loadHysteriaCertificatesForMap } from '../config/hysteria-certificates.js';
 import { formatJson, readTextFile, writePrivateFile } from '../artifacts/files.js';
 import { conversionOutput } from '../artifacts/paths.js';
 import { ConnectionConverter, convertInput } from '../conversion/connections.js';
@@ -24,6 +25,7 @@ export function handlers(env: NodeJS.ProcessEnv, print: (value: unknown) => void
   return {
     async configCheck(args: ConfigArgs) {
       const config = await load(args);
+      await loadHysteriaCertificates(config);
       print({ valid: true, connections: Object.keys(config.connections ?? {}), panels: Object.keys(config.panels ?? {}) });
     },
     async panelsCheck(args: ConfigArgs) { print(await checkPanels(await load(args))); },
@@ -54,6 +56,7 @@ export function handlers(env: NodeJS.ProcessEnv, print: (value: unknown) => void
       const output = await conversionOutput(input, args.output);
       const connections = convertInput(await readTextFile(input), name);
       const result = new ConnectionConverter({ name, rulesUrl, urltest: config.urltest,
+        certificates: await loadHysteriaCertificatesForMap(config, connections),
         ...(config.dns ? { dns: config.dns } : {}),
       }).convert(connections);
       await writePrivateFile(output, formatJson(result));

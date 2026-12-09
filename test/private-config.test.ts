@@ -58,6 +58,17 @@ it('validates panel references, compatible protocol, inbound parameters and 3x n
   } } })).toThrow();
 });
 
+it('allows Hysteria 2 only on 3x-ui and defaults to Salamander without storing passwords in the config', () => {
+  const base = input();
+  const hy2 = { type: 'hysteria2', panel: '3x-main', inbound: { port: 443 } };
+  const parse = (connection: unknown) => parseVpnConfig({ ...base, connections: { '3x-hy2': connection } });
+  expect(parse(hy2).connections!['3x-hy2']).toMatchObject({ inbound: { port: 443, obfs: 'salamander' } });
+  expect(() => parse({ ...hy2, panel: 'wg' })).toThrow('wg-easy');
+  for (const inbound of [{ port: 0 }, { port: 443, obfs: 'unknown' }, { port: 443, password: 'secret' }]) {
+    expect(() => parse({ ...hy2, inbound })).toThrow();
+  }
+});
+
 it('rejects overlapping and non-private WG pools including TUN and explicit reservations', () => {
   const base = input();
   for (const subnet of ['8.8.8.0/24', '10.20.0.1/24', '172.19.0.0/24', 'fd00::/64']) {

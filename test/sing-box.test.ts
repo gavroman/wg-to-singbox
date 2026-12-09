@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { buildSingBoxConfig, parseWireGuard } from '../src/conversion/index.js';
 import { RULES_TEMPLATE_PATH } from '../src/rules/source.js';
 import { wireGuard } from './fixtures/config.js';
+import { hysteriaConfig } from './fixtures/hysteria.js';
+import { loadHysteriaCertificates } from '../src/config/hysteria-certificates.js';
 
 it('passes sing-box 1.14.4 validation', async () => {
   const exec = promisify(execFile);
@@ -27,7 +29,7 @@ it('passes sing-box 1.14.4 validation', async () => {
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 30_000);
 
-it('validates the same converter for single WG, single VLESS, and multiple connections', async () => {
+it('validates the same converter for single WG, VLESS, HY2 and multiple connections', async () => {
   const { ConnectionConverter, wireGuardToUri } = await import('../src/conversion/connections.js');
   const exec = promisify(execFile);
   const binary = process.env.SING_BOX_BINARY ?? 'sing-box';
@@ -36,10 +38,13 @@ it('validates the same converter for single WG, single VLESS, and multiple conne
   const directory = await mkdtemp(join(tmpdir(), 'libertd-multi-core-'));
   const vless = 'vless://b72afc0b-bd96-4bad-a089-33c162ab31b1@198.51.100.2:443?type=tcp&security=reality&flow=xtls-rprx-vision&sni=example.com&pbk=' + Buffer.alloc(32, 3).toString('base64url') + '&sid=1234&fp=chrome';
   const wg = wireGuardToUri(wireGuard());
-  const maps: Record<string, string>[] = [{ 'wg-easy': wg }, { 'wg-dual': wireGuardToUri(wireGuard(true)) }, { '3x-vless': vless }, { 'wg-easy': wg, '3x-wg': wg, '3x-vless': vless }];
-  const converter = new ConnectionConverter({ name: 'iphone', rulesUrl: TEST_RULES_URL,
-    dns: { server: '1.1.1.1', serverName: 'cloudflare-dns.com' } });
   try {
+    const certificates = await loadHysteriaCertificates(await hysteriaConfig(directory));
+    const hy2 = `hysteria2://test@192.0.2.1:443?obfs=salamander&obfs-password=example&pinSHA256=${certificates.get('3x-hy2')!.fingerprint}`;
+    const maps: Record<string, string>[] = [{ 'wg-easy': wg }, { 'wg-dual': wireGuardToUri(wireGuard(true)) },
+      { '3x-vless': vless }, { '3x-hy2': hy2 }, { 'wg-easy': wg, '3x-wg': wg, '3x-vless': vless, '3x-hy2': hy2 }];
+    const converter = new ConnectionConverter({ name: 'iphone', rulesUrl: TEST_RULES_URL, certificates,
+      dns: { server: '1.1.1.1', serverName: 'cloudflare-dns.com' } });
     for (const [index, connections] of maps.entries()) {
       const path = join(directory, `config-${index}.json`);
       const config = converter.convert(connections);

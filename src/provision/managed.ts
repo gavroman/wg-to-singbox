@@ -1,6 +1,7 @@
 import type { JsonObject, JsonValue } from '../types.js';
 import type { VpnConfig } from '../config/private.js';
 import { requireConfig } from '../config/private.js';
+import { loadHysteriaCertificates, loadHysteriaCertificatesForMap, type HysteriaCertificates } from '../config/hysteria-certificates.js';
 import { ConnectionConverter, parseConnectionMap } from '../conversion/connections.js';
 import { collectConnections } from '../panels/index.js';
 import { normalizeProfileName } from '../shared/profile-name.js';
@@ -17,6 +18,7 @@ export interface PrepareOptions {
   previous?: JsonObject;
   clientId?: string;
   readOnly?: boolean;
+  certificates?: HysteriaCertificates;
 }
 export interface PreparedProfile {
   name: string;
@@ -63,12 +65,14 @@ function validatePreparation(config: VpnConfig, options: PrepareOptions = {}): s
 export async function prepareProfile(config: VpnConfig, name: string, options: PrepareOptions = {}): Promise<PreparedProfile> {
   name = normalizeProfileName(name);
   const rulesUrl = validatePreparation(config, options);
-  const converter = new ConnectionConverter({ name,
+  const certificates = options.certificates ?? await loadHysteriaCertificates(config);
+  const converter = new ConnectionConverter({ name, certificates,
     rulesUrl: preservedRulesUrl(rulesUrl, options.previous),
     ...(config.dns ? { dns: config.dns } : {}), urltest: config.urltest,
     ...(config.s3 ? { profileUrl: objectUrl(config.s3, profileKeys(name).singBox) } : {}),
   });
   const connections = await collectConnections(config, name, {
+    certificates,
     ...(options.clientId !== undefined ? { clientId: options.clientId } : {}),
     ...(options.readOnly !== undefined ? { readOnly: options.readOnly } : {}),
   });
@@ -87,14 +91,15 @@ export async function provisionManaged(config: VpnConfig, name: string, options:
   name = normalizeProfileName(name);
   requireConfig(config, ['s3']);
   validatePreparation(config, options);
+  const certificates = options.certificates ?? await loadHysteriaCertificates(config);
   await preflightConnectionsPublication({ name, storage: config.s3!,
     ...(options.outputDirectory !== undefined ? { outputDirectory: options.outputDirectory } : {}),
     ...(options.createOnly !== undefined ? { createOnly: options.createOnly } : {}),
   });
   const previous = await loadPreviousProfile(config, name);
   if (options.createOnly && previous) throw new UserError('Профиль уже существует; --create-only запрещает перезапись.');
-  const prepared = await prepareProfile(config, name, { ...options, ...(previous ? { previous } : {}) });
-  return publishConnectionsProfile({ ...prepared, storage: config.s3!,
+  const prepared = await prepareProfile(config, name, { ...options, certificates, ...(previous ? { previous } : {}) });
+  return publishConnectionsProfile({ ...prepared, certificates, storage: config.s3!,
     ...(options.outputDirectory ? { outputDirectory: options.outputDirectory } : {}),
     ...(options.createOnly !== undefined ? { createOnly: options.createOnly } : {}),
   });
@@ -138,7 +143,9 @@ export async function uploadConnections(config: VpnConfig, name: string, documen
     try { map = JSON.parse(bytes.toString('utf8')); }
     catch { throw new UserError('Некорректный connections.json в S3.'); }
   }
-  return publishConnectionsProfile({ name, config: document, connections: parseConnectionMap(map), storage: config.s3!, ...options });
+  const connections = parseConnectionMap(map);
+  return publishConnectionsProfile({ name, config: document, connections, storage: config.s3!,
+    certificates: await loadHysteriaCertificatesForMap(config, connections), ...options });
 }
 
 function isObject(value: JsonValue | undefined): value is JsonObject {

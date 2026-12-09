@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { JsonObject, JsonValue, StorageOptions } from '../types.js';
 import { connectionParts, parseConnectionMap } from '../conversion/connections.js';
+import type { HysteriaCertificates } from '../config/hysteria-certificates.js';
 import { createWorkingProfile, removeWorkingProfile, ProfileOperationError } from '../artifacts/workspace.js';
 import { ARTIFACTS_DIRECTORY } from '../artifacts/paths.js';
 import { ensureDirectory } from '../artifacts/snapshot.js';
@@ -21,6 +22,7 @@ export interface PublishConnectionsOptions {
   storage: StorageOptions;
   config: JsonObject;
   connections: Record<string, string>;
+  certificates?: HysteriaCertificates;
   outputDirectory?: string;
   createOnly?: boolean;
 }
@@ -50,8 +52,8 @@ function object(value: JsonValue | undefined): value is JsonObject {
 }
 
 /** Validate only connection nodes; routing, logging and other profile policy may be customized. */
-export function validatePublishedConnections(config: JsonObject, connections: Record<string, string>): void {
-  const expected = connectionParts(parseConnectionMap(connections));
+export function validatePublishedConnections(config: JsonObject, connections: Record<string, string>, certificates?: HysteriaCertificates): void {
+  const expected = connectionParts(parseConnectionMap(connections), certificates);
   const seen = new Set<string>();
   for (const field of ['endpoints', 'outbounds'] as const) {
     const actual = config[field] ?? [];
@@ -93,7 +95,7 @@ export async function preflightConnectionsPublication(options: ConnectionsPublic
 
 export async function publishConnectionsProfile(options: PublishConnectionsOptions): Promise<PublishConnectionsResult> {
   const name = normalizeProfileName(options.name);
-  validatePublishedConnections(options.config, options.connections);
+  validatePublishedConnections(options.config, options.connections, options.certificates);
   await preflightConnectionsPublication(options);
   const directory = options.outputDirectory ?? ARTIFACTS_DIRECTORY;
   const work = await createWorkingProfile(name);

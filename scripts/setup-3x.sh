@@ -31,7 +31,9 @@ usage() {
   ./setup-3x.sh -s root@1.2.3.4 -i ~/.ssh/id_ed25519 \
     -u myadmin -w 'my-long-password'
 
-Нужны Bash и Docker на Linux-сервере, доступ к Docker без sudo.
+Нужен Bash на Linux-сервере. Если docker отсутствует, скрипт устанавливает
+docker.io через apt-get (Ubuntu/Debian) и запускает службу Docker.
+Для установки нужен root или sudo без запроса пароля.
 При SSH-пароле локально нужен sshpass. Пароли в аргументах могут попасть
 в историю shell; вместо литералов можно передать значения shell-переменных.
 Ключ сервера проверяется через known_hosts (новый ключ принимается автоматически).
@@ -103,18 +105,45 @@ remote_script() {
   cat <<'REMOTE'
 set -euo pipefail
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
-command -v docker >/dev/null 2>&1 || fail 'Docker не установлен на сервере'
-[[ "$(docker info --format '{{.OSType}}')" == linux ]] ||
+
+if ! command -v docker >/dev/null 2>&1; then
+  command -v apt-get >/dev/null 2>&1 || fail 'Docker отсутствует: автоустановка поддерживается через apt-get. Установи Docker Engine и повтори запуск.'
+  as_root() {
+    if (( EUID == 0 )); then "$@"; else sudo -n -- "$@"; fi
+  }
+  if (( EUID != 0 )); then
+    command -v sudo >/dev/null 2>&1 || fail 'для установки Docker нужен root или sudo без запроса пароля'
+  fi
+
+  echo '>> Устанавливаю Docker Engine (docker.io)...'
+  as_root apt-get update </dev/null
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker.io </dev/null
+  # В некоторых выпусках Debian CLI поставляется отдельным пакетом.
+  if ! command -v docker >/dev/null 2>&1; then
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-cli </dev/null
+  fi
+  if [[ -d /run/systemd/system ]]; then
+    as_root systemctl enable --now docker
+  elif command -v service >/dev/null 2>&1; then
+    as_root service docker start
+  fi
+fi
+
+DOCKER=(docker)
+if (( EUID != 0 )) && ! docker info >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+  DOCKER=(sudo -n -- docker)
+fi
+[[ "$("${DOCKER[@]}" info --format '{{.OSType}}')" == linux ]] ||
   fail 'нужен доступ к Docker Engine на Linux'
 
 # Не подменяем существующую базу пустым named volume при другом mount.
 EXISTS=false
-if docker container inspect 3x-ui >/dev/null 2>&1; then
+if "${DOCKER[@]}" container inspect 3x-ui >/dev/null 2>&1; then
   EXISTS=true
   for spec in '3x-ui-db:/etc/x-ui' '3x-ui-cert:/root/cert' '3x-ui-acme:/root/.acme.sh'; do
     volume=${spec%%:*}
     destination=${spec#*:}
-    actual=$(docker container inspect --format \
+    actual=$("${DOCKER[@]}" container inspect --format \
       "{{range .Mounts}}{{if eq .Destination \"$destination\"}}{{.Type}}:{{.Name}}{{end}}{{end}}" 3x-ui)
     [[ "$actual" == "volume:$volume" ]] ||
       fail "mount $destination отличается от ожидаемого $volume; контейнер не изменён"
@@ -122,20 +151,20 @@ if docker container inspect 3x-ui >/dev/null 2>&1; then
 fi
 
 echo '>> Загружаю официальный образ...'
-docker pull "$IMAGE"
+"${DOCKER[@]}" pull "$IMAGE"
 for volume in 3x-ui-db 3x-ui-cert 3x-ui-acme; do
-  docker volume create "$volume" >/dev/null
+  "${DOCKER[@]}" volume create "$volume" >/dev/null
 done
 
 if [[ "$EXISTS" == true ]]; then
   echo '>> Останавливаю 3x-ui...'
-  docker stop 3x-ui >/dev/null
+  "${DOCKER[@]}" stop 3x-ui >/dev/null
 fi
 
 echo '>> Настраиваю учётные данные и порт панели...'
 # Основной процесс остановлен: CLI меняет ту же базу без параллельной записи.
 # Вывод CLI скрыт, чтобы логин и пароль не попадали в лог скрипта.
-if ! docker run --rm --network none \
+if ! "${DOCKER[@]}" run --rm --network none \
   -v 3x-ui-db:/etc/x-ui \
   --entrypoint /app/x-ui "$IMAGE" setting \
   -username "$PANEL_USER" -password "$PANEL_PASSWORD" -port "$PANEL_PORT" \
@@ -143,9 +172,9 @@ if ! docker run --rm --network none \
   fail 'не удалось настроить базу; существующий контейнер оставлен остановленным (если он был)'
 fi
 
-if [[ "$EXISTS" == true ]]; then docker rm 3x-ui >/dev/null; fi
+if [[ "$EXISTS" == true ]]; then "${DOCKER[@]}" rm 3x-ui >/dev/null; fi
 echo '>> Запускаю 3x-ui в host-сети...'
-docker run -d \
+"${DOCKER[@]}" run -d \
   --name 3x-ui \
   --network host \
   --restart unless-stopped \
@@ -157,7 +186,7 @@ docker run -d \
   "$IMAGE"
 
 sleep 2
-state=$(docker container inspect --format '{{.State.Running}}:{{.RestartCount}}' 3x-ui)
+state=$("${DOCKER[@]}" container inspect --format '{{.State.Running}}:{{.RestartCount}}' 3x-ui)
 [[ "$state" == true:0 ]] ||
   fail 'контейнер остановился или перезапускается; проверь docker logs --tail 50 3x-ui'
 printf '>> Контейнер запущен. Порт панели: %s. TLS и URL-путь — из сохранённых настроек.\n' "$PANEL_PORT"

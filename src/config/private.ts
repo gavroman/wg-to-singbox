@@ -73,6 +73,9 @@ export const panelSchema = z.discriminatedUnion('type', [
 export const connectionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('wireguard'), panel: nonempty, inbound: wgInbound.optional() }),
   z.strictObject({ type: z.literal('vless-reality'), panel: nonempty, inbound: realityInbound }),
+  z.strictObject({ type: z.literal('hysteria2'), panel: nonempty, inbound: z.strictObject({
+    port, obfs: z.enum(['salamander', 'none']).default('salamander'), certFile: nonempty.optional(),
+  }) }),
 ]);
 
 export const vpnConfigSchema = z.strictObject({

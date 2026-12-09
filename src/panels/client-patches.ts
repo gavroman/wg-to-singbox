@@ -80,6 +80,7 @@ const visionPatch: ClientPatch = {
 export function createClientPatchRegistry(): ClientPatchRegistry {
   const registry = new ClientPatchRegistry();
   registry.register('wireguard', () => []);
+  registry.register('hysteria', () => []);
   registry.register('vless', context => {
     // Flow is stored on the shared client: changing it must be compatible with
     // every VLESS binding, including those outside the selected profile.

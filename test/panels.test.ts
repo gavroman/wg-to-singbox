@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { hysteriaConfig } from './fixtures/hysteria.js';
+import { prepareProfile } from '../src/provision/managed.js';
 import { parseVpnConfig } from '../src/config/private.js';
 import { collectConnections, checkPanels } from '../src/panels/index.js';
 import { allocateAddress, ThreeXClientApi, type ThreeXInbound } from '../src/panels/three-x.js';
@@ -48,12 +53,14 @@ function mockPanel() {
       const firstInbound = state.inbounds.find(x => x.id === body!.inboundIds[0])!;
       const vlessFirst = firstInbound.protocol === 'vless';
       state.client = { client: { ...input, id: 11, uuid: vlessFirst ? uuid : '',
+        ...(firstInbound.protocol === 'hysteria' ? { auth: 'test/@auth' } : {}),
         flow: vlessFirst ? input.flow : '',
         privateKey: vlessFirst ? '' : key(1), publicKey: vlessFirst ? '' : publicFromSecret(key(1)),
         allowedIPs: input.allowedIPs?.join(',') ?? '' }, inboundIds: [...body!.inboundIds] };
       if (state.failAfterCreate) { success = false; msg = 'sensitive-server-message'; }
     } else if (route.endsWith('/attach')) {
       state.client!.inboundIds.push(...body!.inboundIds);
+      if (body!.inboundIds.some((id: number) => state.inbounds.find(x => x.id === id)?.protocol === 'hysteria')) state.client!.client.auth ||= 'test/@auth';
       if (body!.inboundIds.some((id: number) => state.inbounds.find(x => x.id === id)?.protocol === 'vless')) state.client!.client.uuid = uuid;
       if (body!.inboundIds.some((id: number) => state.inbounds.find(x => x.id === id)?.protocol === 'wireguard')) {
         state.client!.client.privateKey ||= key(1);
@@ -69,6 +76,13 @@ function mockPanel() {
     }
     else if (route.startsWith('clients/links/')) {
       obj = state.inbounds.filter(x => state.client?.inboundIds.includes(x.id)).map(x => {
+        if (x.protocol === 'hysteria') {
+          const tls = x.streamSettings.tlsSettings;
+          const query = new URLSearchParams({ alpn: 'h3', security: 'tls', sni: '', pinSHA256: tls.settings.pinnedPeerCertSha256[0] });
+          const mask = x.streamSettings.finalmask?.udp[0];
+          if (mask) { query.set('obfs', mask.type); query.set('obfs-password', mask.settings.password); }
+          return `hysteria2://${encodeURIComponent(state.client!.client.auth)}@${x.shareAddr}:${x.port}?${query}#panel-caption`;
+        }
         if (x.protocol === 'wireguard') {
           const params = new URLSearchParams({ address: state.client!.client.allowedIPs, publickey: publicFromSecret(x.settings.secretKey), mtu: '1420' });
           return `wireguard://${encodeURIComponent(key(1))}@vpn.test:${x.port}?${params}#exporter-name`;
@@ -82,6 +96,51 @@ function mockPanel() {
   return state;
 }
 afterEach(() => vi.unstubAllGlobals());
+
+it.each(['salamander', 'none'] as const)('creates, attaches and reuses a HY2 inbound (%s) alongside TCP/443', async obfs => {
+  const dir = await mkdtemp(join(tmpdir(), 'hy2-panel-'));
+  try {
+    const hy = await hysteriaConfig(dir, obfs);
+    const base = config();
+    const mixed = { ...hy, connections: { ...base.connections, ...hy.connections } };
+    const state = mockPanel();
+    state.failAfterCreate = state.failAfterAttach = true;
+    await collectConnections(base, 'phone');
+    const before = state.requests.length;
+    expect(await checkPanels(mixed)).toMatchObject([{ connections: [
+      { status: 'exists' }, { status: 'exists' }, { status: 'will-create' },
+    ] }]);
+    expect(state.requests.slice(before).every(r => !r.body)).toBe(true);
+    const first = await prepareProfile(mixed, 'phone');
+    const inbound = state.inbounds.find(x => x.protocol === 'hysteria')!;
+    expect(inbound).toMatchObject({ remark: '3x-hy2', port: 443, settings: { version: 2 },
+      streamSettings: { hysteriaSettings: { version: 2 }, security: 'tls', tlsSettings: {
+        alpn: ['h3'], certificates: [{ certificateFile: '/root/cert/hysteria2/server.crt', keyFile: '/root/cert/hysteria2/server.key' }],
+      } } });
+    const node = (first.config.outbounds as Row[]).find(o => o.type === 'hysteria2')!;
+    expect(node.password).toBe(state.client!.client.auth);
+    if (obfs === 'salamander') {
+      expect(node.obfs.password).toBe(inbound.streamSettings.finalmask.udp[0].settings.password);
+      expect(node.obfs.password).not.toBe(node.password);
+    } else expect(node.obfs).toBeUndefined();
+    const writes = state.requests.filter(r => r.body).length;
+    expect(await prepareProfile(mixed, 'phone')).toEqual(first);
+    expect(state.requests.filter(r => r.body)).toHaveLength(writes);
+    expect(state.client!.client.flow).toBe('xtls-rprx-vision');
+    const url = new URL(first.connections['3x-hy2']!);
+    url.username = 'wrong-client';
+    state.extraLinks.push(url.href);
+    expect(await collectConnections(mixed, 'phone', { readOnly: true })).toEqual(first.connections);
+    inbound.streamSettings.tlsSettings.settings.pinnedPeerCertSha256 = ['0'.repeat(64)];
+    await expect(checkPanels(mixed)).rejects.toThrow('pinSHA256');
+    state.inbounds = [{ ...inbound, protocol: 'wireguard', remark: 'other' }];
+    await expect(checkPanels(hy)).rejects.toThrow(`UDP/443, inbound #${inbound.id} "other" (wireguard)`);
+    await expect(collectConnections(hy, 'phone')).rejects.toThrow('порт занят');
+    expect(state.requests.filter(r => r.body)).toHaveLength(writes);
+    state.inbounds = []; state.client = undefined;
+    expect((await collectConnections(hy, 'new'))['3x-hy2']).toMatch(/^hysteria2:\/\//);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 describe('panel adapters', () => {
   it('creates named inbound/client attachments once and returns exactly configured links through a custom panel path', async () => {

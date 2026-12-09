@@ -5,6 +5,7 @@ import { UserError, invalidConfig } from '../shared/errors.js';
 import { normalizeProfileName } from '../shared/profile-name.js';
 import { validateUrl } from '../shared/validation.js';
 import { URLTEST_DEFAULTS, validConnectionName } from '../config/private.js';
+import { certificateMatchesHost, type HysteriaCertificates } from '../config/hysteria-certificates.js';
 import { buildSingleWireGuardConfig } from './builder.js';
 import { parseWireGuard } from './parser.js';
 import { integer, isHostname, parseEndpoint } from './network.js';
@@ -16,7 +17,7 @@ export interface ParsedConnection {
   config: JsonObject;
   wireGuard?: WireGuardConfig;
 }
-export type ConnectionHandler = (url: URL, tag: string) => ParsedConnection;
+export type ConnectionHandler = (url: URL, tag: string, certificates?: HysteriaCertificates) => ParsedConnection;
 
 const handlers = new Map<string, ConnectionHandler>();
 
@@ -42,6 +43,7 @@ function checkedUrl(value: string): URL {
   try {
     const url = new URL(value);
     if (url.password || !url.username || (url.pathname && url.pathname !== '/')) throw new Error();
+    if (!url.port && ['hysteria2:', 'hy2:'].includes(url.protocol)) url.port = '443';
     parseEndpoint(`${url.hostname}:${url.port}`);
     decodeURIComponent(url.username);
     return url;
@@ -158,19 +160,42 @@ registerConnectionProtocol('wireguard', (url, tag) => {
 });
 registerConnectionProtocol('vless', parseVless);
 
-function parseConnections(connections: ConnectionMap): ParsedConnection[] {
+export function hysteria2Outbound(url: URL, tag: string, certificates?: HysteriaCertificates) {
+  const p = parameters(url, ['security', 'alpn', 'sni', 'pinSHA256', 'obfs', 'obfs-password']);
+  if ((p.get('security') ?? 'tls') !== 'tls' || (p.get('alpn') ?? 'h3') !== 'h3') invalidConfig('Hysteria 2 TLS/ALPN');
+  const endpoint = parseEndpoint(`${url.hostname}:${url.port || 443}`);
+  const serverName = p.get('sni') || endpoint.address;
+  const pin = required(p, 'pinSHA256').toLowerCase();
+  const cert = certificates?.get(tag) ?? Array.from(certificates?.values() ?? []).find(c => c.fingerprint === pin);
+  if (!cert || cert.fingerprint !== pin || !certificateMatchesHost(cert.x509, serverName)) {
+    throw new UserError(`Подключение ${tag}: пин Hysteria 2 или имя сервера не соответствует доверенному PEM.`);
+  }
+  const obfs = p.get('obfs');
+  if ((obfs !== null && obfs !== 'salamander') || (obfs === null && p.has('obfs-password'))) invalidConfig('Hysteria 2 obfs');
+  return {
+    type: 'hysteria2', tag, server: endpoint.address, server_port: endpoint.port, password: decodeURIComponent(url.username),
+    ...(!isIP(endpoint.address) ? { domain_resolver: '@bootstrap' } : {}),
+    ...(obfs ? { obfs: { type: obfs, password: required(p, 'obfs-password') } } : {}),
+    tls: { enabled: true, server_name: serverName, alpn: ['h3'], certificate_public_key_sha256: [cert.publicKeyPin] },
+  };
+}
+for (const scheme of ['hysteria2', 'hy2']) {
+  registerConnectionProtocol(scheme, (url, tag, certificates) => ({ section: 'outbounds', config: hysteria2Outbound(url, tag, certificates) }));
+}
+
+function parseConnections(connections: ConnectionMap, certificates?: HysteriaCertificates): ParsedConnection[] {
   return Object.entries(parseConnectionMap(connections)).map(([tag, value]) => {
     const url = checkedUrl(value);
     const handler = handlers.get(url.protocol.slice(0, -1));
     if (!handler) throw new UserError(`Подключение ${tag}: неподдерживаемый протокол.`);
-    const parsed = handler(url, tag);
+    const parsed = handler(url, tag, certificates);
     if (parsed.config.tag !== tag) throw new UserError(`Подключение ${tag}: обработчик изменил имя.`);
     return parsed;
   });
 }
 
-export function connectionParts(connections: ConnectionMap): { endpoints: JsonObject[]; outbounds: JsonObject[] } {
-  const parsed = parseConnections(connections);
+export function connectionParts(connections: ConnectionMap, certificates?: HysteriaCertificates): { endpoints: JsonObject[]; outbounds: JsonObject[] } {
+  const parsed = parseConnections(connections, certificates);
   return {
     endpoints: parsed.filter(item => item.section === 'endpoints').map(item => item.config),
     outbounds: parsed.filter(item => item.section === 'outbounds').map(item => item.config),
@@ -183,6 +208,7 @@ export interface ConverterOptions {
   dns?: { server: string; serverName: string };
   urltest?: { url: string; interval: string; tolerance: number };
   profileUrl?: string;
+  certificates?: HysteriaCertificates;
 }
 
 export const RULES_MODE = 'По правилам';
@@ -222,14 +248,16 @@ function withRoutingModes(config: JsonObject, outbound: string, ipv4Only: boolea
 
 export class ConnectionConverter {
   private readonly options: ConverterOptions;
-  constructor(options: ConverterOptions) {
+  private readonly certificates: HysteriaCertificates;
+  constructor({ certificates, ...options }: ConverterOptions) {
     normalizeProfileName(options.name);
     validateUrl(options.rulesUrl, 'routing.rulesUrl', true);
     this.options = structuredClone(options);
+    this.certificates = new Map(certificates);
   }
 
   convert(connections: ConnectionMap): JsonObject {
-    const parsed = parseConnections(connections);
+    const parsed = parseConnections(connections, this.certificates);
     const single = parsed.length === 1 ? parsed[0]! : undefined;
     if (single?.wireGuard?.dns.length) {
       const config = buildSingleWireGuardConfig(single.wireGuard, this.options.rulesUrl, String(single.config.tag));

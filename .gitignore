@@ -7,9 +7,10 @@ coverage/
 credentials
 /artifacts/
 /exports/
-vpn*.private.json
+*.private.json
 .configs-pull-*/
 .configs-backup-*/
+configs/certs/
 *.conf
 *.qr.png
 sing.json

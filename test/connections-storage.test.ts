@@ -11,6 +11,10 @@ import { readOptionalObject, publishObject } from '../src/storage/object.js';
 import { profilePaths } from '../src/artifacts/paths.js';
 import { writePrivateFile } from '../src/artifacts/files.js';
 import { updateRules } from '../src/rules/update.js';
+import { loadHysteriaCertificates } from '../src/config/hysteria-certificates.js';
+import { uploadConnections } from '../src/provision/managed.js';
+import { hysteriaConfig } from './fixtures/hysteria.js';
+import { createHash, X509Certificate } from 'node:crypto';
 
 let mock: Awaited<ReturnType<typeof mockServices>>;
 let directory: string;
@@ -27,6 +31,35 @@ afterEach(async () => {
   await mock?.close();
   if (directory) await rm(directory, { recursive: true, force: true });
   vi.unstubAllEnvs();
+});
+
+it('converts and uploads a pinned HY2 URI using the certificate DER hash and a distinct SPKI pin', async () => {
+  const cfg = await hysteriaConfig(directory);
+  const certificates = await loadHysteriaCertificates(cfg);
+  const x509 = new X509Certificate(await readFile(join(directory, 'hy2.pem')));
+  const pin = x509.fingerprint256.replaceAll(':', '').toLowerCase();
+  const spki = createHash('sha256').update(x509.publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+  const uri = `hy2://client%2540pw@192.0.2.1?alpn=h3&obfs=salamander&obfs-password=mask%2Fpw&pinSHA256=${pin}&security=tls&sni=#caption`;
+  // Standalone --name differs from the tag in the private config.
+  const links = { custom: uri };
+  const converter = new ConnectionConverter({ name: 'phone', rulesUrl: TEST_RULES_URL, dns: cfg.dns!, certificates });
+  const doc = converter.convert(links);
+  expect(doc.outbounds).toContainEqual({ type: 'hysteria2', tag: 'custom', server: '192.0.2.1', server_port: 443,
+    password: 'client%40pw', obfs: { type: 'salamander', password: 'mask/pw' },
+    tls: { enabled: true, server_name: '192.0.2.1', alpn: ['h3'], certificate_public_key_sha256: [spki] } });
+
+  for (const invalid of [uri.replace(pin, '1'.repeat(64)), uri.replace('192.0.2.1', '192.0.2.2'),
+    uri.replace('sni=', 'sni=foreign.test'), uri.replace('obfs-password=mask%2Fpw&', ''), uri.replace('&obfs=salamander', ''),
+    uri.replace('obfs=salamander', 'obfs=other'), uri.replace('#caption', '&insecure=1'), uri.replace('#caption', '&alpn=h3')]) {
+    expect(() => converter.convert({ custom: invalid })).toThrow();
+    try { converter.convert({ custom: invalid }); } catch (e) { expect(String(e)).not.toMatch(/mask%2Fpw|client%2540pw/i); }
+  }
+  await expect(uploadConnections({ ...cfg, s3: storage() }, 'phone', doc, { custom: uri.replace(pin, '1'.repeat(64)) },
+    { outputDirectory: directory })).rejects.toThrow('пин');
+  expect(mock.state.objects.size).toBe(0);
+  await uploadConnections({ ...cfg, s3: storage() }, 'phone', doc, links, { outputDirectory: directory });
+  expect(JSON.parse(mock.state.objects.get('/test-bucket/profiles/sf-phone/sing-box.json')!.toString())).toEqual(doc);
+  expect(JSON.parse(mock.state.objects.get('/test-bucket/profiles/sf-phone/connections.json')!.toString())).toEqual(links);
 });
 
 it('publishes a connections bundle and preserves legacy WG bytes and links on upgrade', async () => {

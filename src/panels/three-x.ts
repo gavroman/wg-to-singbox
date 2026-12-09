@@ -4,6 +4,8 @@ import ipaddr from 'ipaddr.js';
 import { z } from 'zod';
 import type { ConnectionConfig } from '../config/private.js';
 import { privateIpv4Subnet, subnetsOverlap } from '../config/private.js';
+import { certificateMatchesHost, type HysteriaCertificates } from '../config/hysteria-certificates.js';
+import { hysteria2Outbound } from '../conversion/connections.js';
 import { UserError } from '../shared/errors.js';
 import { requestText } from '../shared/http.js';
 import { validateUrl } from '../shared/validation.js';
@@ -23,7 +25,7 @@ const inboundSchema = z.object({
 export type ThreeXInbound = z.infer<typeof inboundSchema>;
 const clientSchema = z.object({
   email: z.string(), id: z.union([z.number(), z.string()]).optional(), uuid: z.string().optional(),
-  enable: z.boolean().optional(), flow: z.string().optional(),
+  enable: z.boolean().optional(), flow: z.string().optional(), auth: z.string().nullish(),
   privateKey: z.string().optional(), publicKey: z.string().optional(),
   allowedIPs: z.union([z.string(), z.array(z.string())]).optional(),
 }).passthrough();
@@ -53,6 +55,33 @@ function entries(inbound: ThreeXInbound): Record<string, unknown>[] {
 function transport(inbound: ThreeXInbound): string {
   return String(inbound.streamSettings.network ?? inbound.streamSettings.method ?? 'tcp').toLowerCase();
 }
+// Managed listeners bind all addresses. A Unix socket does not consume an IP port.
+function usesTransport(inbound: ThreeXInbound, protocol: 'tcp' | 'udp'): boolean {
+  if (inbound.listen?.startsWith('/') || inbound.listen?.startsWith('@')) return false;
+  if (['wireguard', 'amneziawg', 'tuic', 'hysteria'].includes(inbound.protocol)) return protocol === 'udp';
+  if (inbound.protocol === 'masque') {
+    const alpn = strings(record(inbound.streamSettings.tlsSettings).alpn);
+    return protocol === 'tcp' ? alpn.includes('h2') : !alpn.includes('h2') || alpn.includes('h3');
+  }
+  if (inbound.protocol === 'shadowsocks' || inbound.protocol === 'tunnel') {
+    const networks = strings(inbound.settings[inbound.protocol === 'tunnel' ? 'allowedNetwork' : 'network']);
+    if (networks.length) return networks.includes(protocol);
+  }
+  if (inbound.protocol === 'mixed' && inbound.settings.udp === true && protocol === 'udp') return true;
+  return ['kcp', 'mkcp', 'quic', 'hysteria'].includes(transport(inbound)) ? protocol === 'udp' : protocol === 'tcp';
+}
+
+const hy2CertPath = '/root/cert/hysteria2/server.crt';
+const hy2KeyPath = '/root/cert/hysteria2/server.key';
+// Undefined means no mask, null means a mask the client URI cannot represent.
+function salamanderPassword(inbound: ThreeXInbound): string | null | undefined {
+  const udp = record(inbound.streamSettings.finalmask).udp;
+  if (udp === undefined || (Array.isArray(udp) && udp.length === 0)) return undefined;
+  if (!Array.isArray(udp) || udp.length !== 1 || record(udp[0]).type !== 'salamander') return null;
+  const settings = record(record(udp[0]).settings);
+  return typeof settings.password === 'string' && settings.password && Object.keys(settings).every(k => k === 'password')
+    ? settings.password : null;
+}
 function reality(inbound: ThreeXInbound): Record<string, unknown> { return record(inbound.streamSettings.realitySettings); }
 function keyBytes(key: string): Buffer {
   const bytes = Buffer.from(key, 'base64');
@@ -80,10 +109,13 @@ function addressesInside(addresses: string[], subnet: string): boolean {
 
 export class ThreeXClientApi {
   private readonly baseUrl: string;
-  constructor(url: string, private readonly token: string, private readonly patches: ClientPatchRegistry = createClientPatchRegistry()) {
+  private readonly host: string;
+  constructor(url: string, private readonly token: string, private readonly patches: ClientPatchRegistry = createClientPatchRegistry(),
+    private readonly certificates?: HysteriaCertificates) {
     const base = validateUrl(url, '3x-ui URL');
     if (base.search || base.hash || base.username || base.password || !token) throw new UserError('Неверные настройки доступа к 3x-ui.');
     this.baseUrl = `${base.href.replace(/\/+$/, '')}/panel/api/`;
+    this.host = base.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   }
   private async envelope(path: string, body?: unknown) {
     const response = await requestText(`${this.baseUrl}${path}`, {
@@ -140,6 +172,23 @@ export class ThreeXClientApi {
         const addresses = strings(client.allowedIPs).filter(x => !['0.0.0.0/0', '::/0'].includes(x));
         if (addresses.length && !addressesInside(addresses, wg.subnet)) fail('subnet');
       }
+    } else if (connection.type === 'hysteria2') {
+      if (inbound.protocol !== 'hysteria' || transport(inbound) !== 'hysteria' || inbound.streamSettings.security !== 'tls' ||
+          inbound.settings.version !== 2 || record(inbound.streamSettings.hysteriaSettings).version !== 2) fail('protocol/transport/security/version');
+      const tls = record(inbound.streamSettings.tlsSettings);
+      if (strings(tls.alpn).join(',') !== 'h3') fail('tls.alpn');
+      const cert = this.certificates?.get(name);
+      if (!cert) return fail('certificate');
+      if (!certificateMatchesHost(cert.x509, String(tls.serverName || this.host))) fail('tls.serverName');
+      const files = Array.isArray(tls.certificates) ? tls.certificates : [];
+      if (files.length !== 1 || record(files[0]).certificateFile !== hy2CertPath || record(files[0]).keyFile !== hy2KeyPath) fail('tls.certificates');
+      const pins = strings(record(tls.settings).pinnedPeerCertSha256);
+      if (pins.length !== 1 || !(pins[0]!.replaceAll(':', '').toLowerCase() === cert.fingerprint ||
+          pins[0] === Buffer.from(cert.fingerprint, 'hex').toString('base64'))) fail('tls.pinSHA256');
+      const password = salamanderPassword(inbound);
+      if (password === null || (password !== undefined) !== (connection.inbound.obfs === 'salamander')) fail('obfs');
+      const addresses = advertisedEndpoints(inbound);
+      if (addresses.length && !addresses.some(e => e.host.toLowerCase() === this.host && e.port === expected.port)) fail('endpoint');
     } else {
       if (inbound.protocol !== 'vless' || !['tcp', 'raw'].includes(transport(inbound)) || inbound.streamSettings.security !== 'reality') fail('protocol/transport/security');
       const r = reality(inbound);
@@ -148,18 +197,24 @@ export class ThreeXClientApi {
       if (JSON.stringify(actual) !== JSON.stringify([...connection.inbound.reality.serverNames].sort())) fail('reality.serverNames');
     }
   }
-  async ensureInbound(name: string, connection: ConnectionConfig, inbounds: ThreeXInbound[], readOnly = false): Promise<ThreeXInbound> {
+  inspectInbound(name: string, connection: ConnectionConfig, inbounds: ThreeXInbound[]): ThreeXInbound | undefined {
     const existing = this.findInbound(inbounds, name);
     if (existing) { this.validateInbound(existing, connection, name); return existing; }
-    if (readOnly) throw new UserError(`3x-ui: inbound ${name} отсутствует (только чтение).`);
     const expected = connection.inbound;
     if (!expected) throw new UserError(`Подключению ${name} нужны параметры inbound.`);
-    const udp = connection.type === 'wireguard';
-    if (inbounds.some(x => (x.nodeId == null || x.nodeId === 0) && x.port === expected.port && (x.protocol === 'wireguard') === udp)) {
-      throw new UserError(`3x-ui: ${name}: порт занят другим inbound.`);
+    const protocol = connection.type === 'vless-reality' ? 'tcp' : 'udp';
+    const occupant = inbounds.find(x => (x.nodeId == null || x.nodeId === 0) && x.port === expected.port && usesTransport(x, protocol));
+    if (occupant) {
+      throw new UserError(`3x-ui: ${name}: порт занят: ${protocol.toUpperCase()}/${expected.port}, inbound #${occupant.id} ${JSON.stringify(occupant.remark)} (${occupant.protocol}).`);
     }
+    return undefined;
+  }
+  async ensureInbound(name: string, connection: ConnectionConfig, inbounds: ThreeXInbound[], readOnly = false): Promise<ThreeXInbound> {
+    const existing = this.inspectInbound(name, connection, inbounds);
+    if (existing) return existing;
+    if (readOnly) throw new UserError(`3x-ui: inbound ${name} отсутствует (только чтение).`);
     const body: Record<string, unknown> = {
-      remark: name, enable: true, listen: '', port: expected.port, expiryTime: 0, total: 0,
+      remark: name, enable: true, listen: '', port: connection.inbound!.port, expiryTime: 0, total: 0,
       sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: false },
     };
     if (connection.type === 'wireguard') {
@@ -177,6 +232,18 @@ export class ThreeXClientApi {
         secretKey, clients: [], peers: [], noKernelTun: false, subnetIp: cfg.subnet.split('/')[0], subnetCidr: Number(cfg.subnet.split('/')[1]),
         ...(cfg.mtu === undefined ? {} : { mtu: cfg.mtu }),
       }, streamSettings: {} });
+    } else if (connection.type === 'hysteria2') {
+      const cert = this.certificates?.get(name);
+      if (!cert) throw new UserError(`Для ${name} не загружен публичный PEM.`);
+      Object.assign(body, { protocol: 'hysteria', shareAddrStrategy: 'custom', shareAddr: this.host,
+        settings: { version: 2, clients: [] }, streamSettings: {
+          network: 'hysteria', security: 'tls', hysteriaSettings: { version: 2 },
+          tlsSettings: { alpn: ['h3'], certificates: [{ certificateFile: hy2CertPath, keyFile: hy2KeyPath }],
+            settings: { pinnedPeerCertSha256: [cert.fingerprint] } },
+          ...(connection.inbound.obfs === 'salamander' ? { finalmask: { udp: [
+            { type: 'salamander', settings: { password: randomBytes(24).toString('base64url') } },
+          ] } } : {}),
+        } });
     } else {
       const keys = parsed(z.object({ privateKey: z.string().min(1), publicKey: z.string().min(1) }), await this.request('server/getNewX25519Cert'), 'ключей REALITY');
       Object.assign(body, { protocol: 'vless', settings: { clients: [], decryption: 'none', fallbacks: [] }, streamSettings: {
@@ -242,6 +309,9 @@ export class ThreeXClientApi {
     // Attach may generate protocol fields or drop irrelevant creation fields.
     // Plan against the latest read-back and apply only still-missing values.
     client = await applyClientPatches(this.patches, { client, targets, inbounds }, this, readOnly);
+    if (selected.some(x => x.config.type === 'hysteria2') && !client.client.auth) {
+      throw new UserError('3x-ui: панель не вернула auth клиента Hysteria 2.');
+    }
     for (const target of wgSelected) {
       const actual = strings(client.tunnelAllowedIPs?.[String(target.inbound.id)] ?? client.client.allowedIPs);
       if (target.config.type === 'wireguard' && !addressesInside(actual, target.config.inbound!.subnet)) throw new UserError(`3x-ui: ${target.name}: панель выдала адрес вне заданной подсети.`);
@@ -249,10 +319,11 @@ export class ThreeXClientApi {
     return client;
   }
   selectLink(links: string[], client: ThreeXClient, inbound: ThreeXInbound, connection: ConnectionConfig, name: string): string {
-    const endpoint = connection.inbound?.endpoint;
+    const endpoint = connection.type === 'hysteria2' ? { host: this.host, port: inbound.port } : connection.inbound?.endpoint;
     const candidates = links.filter(link => {
       let uri: URL;
       try { uri = new URL(link); } catch { return false; }
+      if (!uri.port && ['hysteria2:', 'hy2:'].includes(uri.protocol)) uri.port = '443';
       const hostname = uri.hostname.replace(/^\[|\]$/g, '').toLowerCase();
       if (endpoint && (hostname !== endpoint.host.replace(/^\[|\]$/g, '').toLowerCase() || Number(uri.port) !== endpoint.port)) return false;
       // Without a user endpoint, use the inbound's advertised port; credentials
@@ -269,6 +340,16 @@ export class ThreeXClientApi {
         try { privateKey = decodeURIComponent(uri.username); } catch { return false; }
         return privateKey === client.client.privateKey;
       }
+      if (connection.type === 'hysteria2') {
+        if (!['hysteria2:', 'hy2:'].includes(uri.protocol) || uri.password || (uri.pathname && uri.pathname !== '/') ||
+            !client.client.auth || !client.inboundIds.includes(inbound.id)) return false;
+        const serverName = record(inbound.streamSettings.tlsSettings).serverName || hostname;
+        try {
+          const outbound = hysteria2Outbound(uri, name, this.certificates);
+          return outbound.password === client.client.auth && outbound.obfs?.password === salamanderPassword(inbound) &&
+            outbound.tls.server_name === serverName;
+        } catch { return false; }
+      }
       if (uri.protocol !== 'vless:' || uri.searchParams.get('security') !== 'reality' || uri.searchParams.get('flow') !== 'xtls-rprx-vision') return false;
       const uuid = client.client.uuid ?? (typeof client.client.id === 'string' ? client.client.id : '');
       const r = reality(inbound);
@@ -280,6 +361,7 @@ export class ThreeXClientApi {
     const byIdentity = new Map<string, string>();
     for (const candidate of candidates) {
       const uri = new URL(candidate); uri.hash = ''; uri.searchParams.sort();
+      if (connection.type === 'hysteria2') { uri.protocol = 'hysteria2:'; if (!uri.port) uri.port = '443'; }
       if (!byIdentity.has(uri.href)) byIdentity.set(uri.href, candidate);
     }
     const unique = [...byIdentity.values()];
